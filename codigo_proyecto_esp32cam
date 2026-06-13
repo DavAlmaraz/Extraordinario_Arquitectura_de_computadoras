@@ -1,0 +1,212 @@
+*
+ * Proyecto: Sistema de Alarma con Captura Fotográfica
+ * Hardware: ESP32-CAM (AI Thinker)
+ * Autor: Jesus David Almaraz Martinez
+ * Descripción: Al detectar la apertura de una puerta mediante un sensor magnético, 
+ * el sistema enciende un LED de alerta, toma una fotografía y la envía 
+ * inmediatamente mediante un Bot de Telegram.
+ */
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include "esp_camera.h"
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+
+// ==========================================
+// 1. CREDENCIALES DE RED Y TELEGRAM
+// ==========================================
+const char* ssid = "PCM";
+const char* password = "00000000";
+const char* botToken = "8729929551:AAHxfR2Uomvsl5LZs30jxxoVkt0chzZmx3U";  //REEMPLAZALO POR TU TOKEN
+const String chat_id = "1736650645";     //TU ID DE USUARIO
+
+// ==========================================
+// 2. DEFINICIÓN DE PINES EXTERNOS
+// ==========================================
+const int SENSOR_PIN = 13; // Sensor magnético
+const int LED_ROJO = 14;   // Alerta (Puerta Abierta)
+const int LED_VERDE = 15;  // Seguro (Puerta Cerrada)
+const int FLASH_LED = 4;   // Flash integrado en el ESP32-CAM
+
+bool estadoAlertaEnviada = false;
+
+// ==========================================
+// 3. PINES INTERNOS DE LA CÁMARA (AI THINKER)
+// ==========================================
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+// Clientes para la conexión
+WiFiClientSecure clientTCP;
+UniversalTelegramBot bot(BOT_TOKEN, clientTCP);
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Configuración de Pines
+  pinMode(SENSOR_PIN, INPUT_PULLUP);
+  pinMode(LED_ROJO, OUTPUT);
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(FLASH_LED, OUTPUT);
+
+  // Estado inicial: Puerta segura
+  digitalWrite(LED_VERDE, HIGH);
+  digitalWrite(LED_ROJO, LOW);
+  digitalWrite(FLASH_LED, LOW);
+
+  // Conexión Wi-Fi
+  Serial.print("Conectando a Wi-Fi");
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWi-Fi Conectado.");
+  clientTCP.setInsecure(); // Necesario para la API de Telegram
+
+  // Configuración de la Cámara
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+
+  // Calidad de imagen (UXGA es máxima resolución, usamos SVGA para Telegram)
+  if(psramFound()){
+    config.frame_size = FRAMESIZE_SVGA;
+    config.jpeg_quality = 10;
+    config.fb_count = 2;
+  } else {
+    config.frame_size = FRAMESIZE_CIF;
+    config.jpeg_quality = 12;
+    config.fb_count = 1;
+  }
+
+  // Inicializar Cámara
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Error al iniciar cámara: 0x%x", err);
+    return;
+  }
+
+  // Mensaje de inicio
+  bot.sendMessage(CHAT_ID, "✅ Sistema ESP32-CAM Iniciado y Monitoreando.", "");
+}
+
+void loop() {
+  int estadoPuerta = digitalRead(SENSOR_PIN);
+
+  // LÓGICA: SI LA PUERTA SE ABRE
+  if (estadoPuerta == HIGH && !estadoAlertaEnviada) {
+    Serial.println("¡Alerta! Puerta abierta.");
+    
+    digitalWrite(LED_VERDE, LOW);
+    digitalWrite(LED_ROJO, HIGH);
+    
+    // Encender Flash para la foto
+    digitalWrite(FLASH_LED, HIGH);
+    delay(500); // Dar tiempo a que el lente ajuste la luz
+    
+    // Enviar foto a Telegram
+    enviarFotoTelegram();
+    
+    // Apagar Flash
+    digitalWrite(FLASH_LED, LOW);
+    
+    estadoAlertaEnviada = true; 
+  }
+  
+  // LÓGICA: SI LA PUERTA SE CIERRA
+  if (estadoPuerta == LOW && estadoAlertaEnviada) {
+    Serial.println("Puerta asegurada.");
+    
+    digitalWrite(LED_ROJO, LOW);
+    digitalWrite(LED_VERDE, HIGH);
+    
+    bot.sendMessage(CHAT_ID, "🔒 La puerta ha sido cerrada.", "");
+    estadoAlertaEnviada = false;
+  }
+
+  delay(200); // Pequeña pausa para estabilizar lecturas
+}
+
+// ==========================================
+// FUNCIÓN PARA CAPTURAR Y ENVIAR FOTO
+// ==========================================
+void enviarFotoTelegram() {
+  camera_fb_t * fb = NULL;
+  fb = esp_camera_fb_get(); // Capturar imagen
+  if (!fb) {
+    Serial.println("Error al capturar la imagen");
+    bot.sendMessage(CHAT_ID, "⚠️ Alerta de apertura, pero falló la cámara.", "");
+    return;
+  }
+
+  Serial.println("Enviando foto a Telegram...");
+  
+  // Conectar a los servidores de Telegram para enviar el archivo binario
+  if (clientTCP.connect("api.telegram.org", 443)) {
+    String head = "--BoundaryString\r\nContent-Disposition: form-data; name=\"chat_id\"; \r\n\r\n" + CHAT_ID + "\r\n--BoundaryString\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"alerta.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n";
+    String tail = "\r\n--BoundaryString--\r\n";
+
+    uint32_t imageLen = fb->len;
+    uint32_t extraLen = head.length() + tail.length();
+    uint32_t totalLen = imageLen + extraLen;
+  
+    // Encabezados HTTP POST
+    clientTCP.println("POST /bot" + BOT_TOKEN + "/sendPhoto HTTP/1.1");
+    clientTCP.println("Host: api.telegram.org");
+    clientTCP.println("Content-Length: " + String(totalLen));
+    clientTCP.println("Content-Type: multipart/form-data; boundary=BoundaryString");
+    clientTCP.println();
+    clientTCP.print(head); // Enviar datos de preparación
+  
+    // Enviar la imagen dividida en bloques para no saturar la memoria
+    uint8_t *fbBuf = fb->buf;
+    size_t fbLen = fb->len;
+    for (size_t n=0; n<fbLen; n=n+1024) {
+      if (n+1024 < fbLen) {
+        clientTCP.write(fbBuf, 1024);
+        fbBuf += 1024;
+      } else if (fbLen%1024>0) {
+        size_t remainder = fbLen%1024;
+        clientTCP.write(fbBuf, remainder);
+      }
+    }   
+    clientTCP.print(tail); // Cerrar paquete HTTP
+  }
+  
+  esp_camera_fb_return(fb); // Liberar la memoria RAM del ESP32
+  Serial.println("¡Foto enviada con éxito!");
+}
